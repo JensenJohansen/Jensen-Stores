@@ -11,6 +11,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.status import *
 from knox.auth import TokenAuthentication
+from django.contrib.auth.signals import user_logged_out
 from django.utils import timezone
 try:
     from drf_yasg.utils import swagger_auto_schema
@@ -74,7 +75,24 @@ class LoginView(KnoxLoginView):
     ),
 )
 class LogoutView(KnoxLogoutView):
-    permission_classes=[IsAuthenticated]
+    authentication_classes = [TokenAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, format=None):
+        auth = getattr(request, "_auth", None)
+        if auth is not None:
+            try:
+                auth.delete()
+            except Exception:
+                pass
+        user = getattr(request, "user", None)
+        if getattr(user, "is_authenticated", False):
+            user_logged_out.send(
+                sender=user.__class__,
+                request=request,
+                user=user,
+            )
+        return Response(status=HTTP_204_NO_CONTENT)
 
 
 class SubscriptionListView(ListCreateAPIView):

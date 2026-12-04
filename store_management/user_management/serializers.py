@@ -121,6 +121,12 @@ def _get_role_permission_flags(user):
         "order_management.delete_payment",
         "order_management.view_payment",
     )
+    can_manage_expenses = has_any(
+        "order_management.add_expense",
+        "order_management.change_expense",
+        "order_management.delete_expense",
+        "order_management.view_expense",
+    )
     is_shop_owner = all(
         (
             can_manage_users,
@@ -153,6 +159,8 @@ def _get_role_permission_flags(user):
         "can_manage_stock_transfers": can_manage_stock_transfers,
         "can_create_orders": can_create_orders,
         "can_manage_payments": can_manage_payments,
+        "can_manage_expenses": can_manage_expenses,
+        "can_view_debts": is_shop_owner,
     }
 
 

@@ -18,6 +18,7 @@ ROLE_PERMISSION_MODELS = {
         ("stock_management", "stocktransfer"): ("add", "change", "delete", "view"),
         ("order_management", "goodsorder"): ("add", "change", "delete", "view"),
         ("order_management", "payment"): ("add", "change", "delete", "view"),
+        ("order_management", "expense"): ("add", "change", "delete", "view"),
         ("order_management", "order"): ("add", "change", "delete", "view"),
     },
     "storekeeper": {

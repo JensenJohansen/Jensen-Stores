@@ -56,9 +56,9 @@ class OrderApprovalAPITests(APITestCase):
             store_name="Main Store",
             company=self.company,
             store_location="City Center",
-            store_supervisor=self.salesperson,
             added_by=self.salesperson,
         )
+        self.store.store_supervisor.add(self.salesperson)
         self.goods_type = GoodsType.objects.create(
             goods_type="Groceries",
             company=self.company,
@@ -121,9 +121,9 @@ class OrderCustomerAPITests(APITestCase):
             store_name="Main Store",
             company=self.company,
             store_location="City Center",
-            store_supervisor=self.salesperson,
             added_by=self.salesperson,
         )
+        self.store.store_supervisor.add(self.salesperson)
         self.goods_type = GoodsType.objects.create(
             goods_type="Groceries",
             company=self.company,
@@ -268,16 +268,16 @@ class StorekeeperOrderVisibilityTests(APITestCase):
             store_name="Store A",
             company=self.company,
             store_location="Kinondoni",
-            store_supervisor=self.storekeeper,
             added_by=self.salesperson,
         )
+        self.store_a.store_supervisor.add(self.storekeeper)
         self.store_b = Store.objects.create(
             store_name="Store B",
             company=self.company,
             store_location="Ilala",
-            store_supervisor=self.other_storekeeper,
             added_by=self.salesperson,
         )
+        self.store_b.store_supervisor.add(self.other_storekeeper)
         self.goods_type = GoodsType.objects.create(goods_type="Hardware", company=self.company)
         self.goods_a = Goods.objects.create(
             goods_name="Ceiling Fan",
@@ -372,3 +372,58 @@ class StorekeeperOrderVisibilityTests(APITestCase):
         )
 
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_shared_store_lets_both_storekeepers_issue(self):
+        self.store_a.store_supervisor.add(self.other_storekeeper)
+        self.client.force_authenticate(user=self.other_storekeeper)
+
+        response = self.client.patch(
+            reverse("single_goods_order", args=[self.visible_line.id]),
+            {"goods_issue": {"issued_status": True, "goods_quantity": self.visible_line.goods_quantity}},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.visible_line.refresh_from_db()
+        self.assertTrue(self.visible_line.issued_status)
+        self.assertEqual(self.visible_line.issuer_id, self.other_storekeeper.id)
+
+    def test_dual_role_sales_scope_sees_pending_company_orders(self):
+        self.storekeeper.groups.add(Group.objects.get(name="salesperson"))
+        pending = Order.objects.create(
+            creator=self.salesperson,
+            authorization_status=OrderAuthorizationStatus.PENDING,
+            order_caption="Awaiting approval",
+        )
+        pending.order_goods.create(
+            goods=self.goods_a,
+            goods_quantity=1,
+            price=50000,
+        )
+        self.client.force_authenticate(user=self.storekeeper)
+
+        store_view = self.client.get(reverse("create_order"))
+        store_numbers = [row["order_no"] for row in store_view.data["results"]]
+        self.assertNotIn(pending.order_no, store_numbers)
+
+        sales_view = self.client.get(reverse("create_order"), {"scope": "salesman"})
+        sales_numbers = [row["order_no"] for row in sales_view.data["results"]]
+        self.assertIn(pending.order_no, sales_numbers)
+        self.assertIn(self.hidden_order.order_no, sales_numbers)
+
+    def test_storekeeper_cannot_bypass_filter_with_sales_scope(self):
+        pending = Order.objects.create(
+            creator=self.salesperson,
+            authorization_status=OrderAuthorizationStatus.PENDING,
+            order_caption="Still pending",
+        )
+        pending.order_goods.create(
+            goods=self.goods_a,
+            goods_quantity=1,
+            price=50000,
+        )
+        self.client.force_authenticate(user=self.storekeeper)
+
+        response = self.client.get(reverse("create_order"), {"scope": "salesman"})
+        numbers = [row["order_no"] for row in response.data["results"]]
+        self.assertNotIn(pending.order_no, numbers)

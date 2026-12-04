@@ -42,6 +42,7 @@ class Order(models.Model):
     approved_at=models.DateTimeField(_("approved at"), blank=True, null=True)
     rejected_at=models.DateTimeField(_("rejected at"), blank=True, null=True)
     paid_at=models.DateTimeField(_("paid at"), blank=True, null=True)
+    on_credit = models.BooleanField(_("sold on credit"), default=False)
     date_added=models.DateTimeField(_("Date an order created"), auto_now=True)
     class Meta:
         '''Meta definition for Order.'''
@@ -116,6 +117,63 @@ class Payment(models.Model):
 
     def __str__(self):
         return f"{self.order_id} - {self.amount} {self.method}"
+
+
+class Expense(models.Model):
+    CATEGORY_CHOICES = [
+        ("rent", "Rent"),
+        ("utilities", "Utilities"),
+        ("salaries", "Salaries"),
+        ("transport", "Transport"),
+        ("marketing", "Marketing"),
+        ("maintenance", "Maintenance"),
+        ("supplies", "Office supplies"),
+        ("tax", "Tax"),
+        ("other", "Other"),
+    ]
+    METHOD_CHOICES = [
+        ("cash", "Cash"),
+        ("bank", "Bank"),
+        ("mobile_money", "Mobile money"),
+        ("card", "Card"),
+    ]
+
+    company = models.ForeignKey(
+        "user_management.Company",
+        verbose_name=_("company"),
+        related_name="expenses",
+        on_delete=models.CASCADE,
+    )
+    title = models.CharField(_("title"), max_length=150)
+    category = models.CharField(_("category"), max_length=30, choices=CATEGORY_CHOICES, default="other")
+    amount = models.FloatField(_("amount"))
+    method = models.CharField(_("payment method"), max_length=30, choices=METHOD_CHOICES, default="cash")
+    expense_date = models.DateField(_("expense date"), default=timezone.localdate)
+    store = models.ForeignKey(
+        "stock_management.Store",
+        verbose_name=_("store"),
+        related_name="expenses",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    reference = models.CharField(_("reference"), max_length=100, blank=True, null=True)
+    note = models.TextField(_("note"), blank=True, null=True)
+    recorded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        verbose_name=_("recorded by"),
+        related_name="expenses_recorded",
+        on_delete=models.CASCADE,
+    )
+    date_added = models.DateTimeField(_("date added"), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _("Expense")
+        verbose_name_plural = _("Expenses")
+        ordering = ["-expense_date", "-id"]
+
+    def __str__(self):
+        return f"{self.title} - {self.amount}"
 
 
 class AuditLog(models.Model):

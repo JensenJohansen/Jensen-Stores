@@ -34,9 +34,9 @@ class BulkGoodsUploadAPITests(APITestCase):
             store_name="Main Store",
             company=self.company,
             store_location="City Center",
-            store_supervisor=self.user,
             added_by=self.user,
         )
+        self.store.store_supervisor.add(self.user)
         self.goods_type = GoodsType.objects.create(
             goods_type="Groceries",
             company=self.company,
@@ -157,9 +157,9 @@ class GoodsAccessAPITests(APITestCase):
             store_name="Sales Floor",
             company=self.company,
             store_location="City Center",
-            store_supervisor=self.user,
             added_by=self.user,
         )
+        self.store.store_supervisor.add(self.user)
         self.goods_type = GoodsType.objects.create(
             goods_type="Beverages",
             company=self.company,
@@ -212,16 +212,16 @@ class LeakageAPITests(APITestCase):
             store_name="Main Store",
             company=self.company,
             store_location="City Center",
-            store_supervisor=self.user,
             added_by=self.user,
         )
+        self.store.store_supervisor.add(self.user)
         self.other_store = Store.objects.create(
             store_name="Other Store",
             company=self.other_company,
             store_location="Uzunguni",
-            store_supervisor=self.user,
             added_by=self.user,
         )
+        self.other_store.store_supervisor.add(self.user)
         self.goods_type = GoodsType.objects.create(
             goods_type="Groceries",
             company=self.company,
@@ -323,3 +323,77 @@ class LeakageAPITests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(Supplier.objects.filter(supplier_name="Permission Supplier").count(), 1)
+
+
+class StoreSupervisorAPITests(APITestCase):
+    def setUp(self):
+        self.company = Company.objects.create(
+            company_name="Jensen Stores",
+            company_location="Dar es Salaam",
+            company_tin="123456789",
+        )
+        self.owner = get_user_model().objects.create_user(
+            username="owner-stores",
+            password="pass12345",
+            first_name="Shop",
+            last_name="Owner",
+            phone_number="255700000201",
+            email="owner-stores@example.com",
+            user_company=self.company,
+        )
+        self.keeper_one = get_user_model().objects.create_user(
+            username="keeper-alpha",
+            password="pass12345",
+            first_name="Keep",
+            last_name="Alpha",
+            phone_number="255700000202",
+            email="keeper-alpha@example.com",
+            user_company=self.company,
+        )
+        self.keeper_two = get_user_model().objects.create_user(
+            username="keeper-beta",
+            password="pass12345",
+            first_name="Keep",
+            last_name="Beta",
+            phone_number="255700000203",
+            email="keeper-beta@example.com",
+            user_company=self.company,
+        )
+        self.owner.groups.add(Group.objects.create(name="shopowner"))
+        self.client.force_authenticate(user=self.owner)
+
+    def test_create_store_with_multiple_supervisors(self):
+        response = self.client.post(
+            reverse("store"),
+            {
+                "store": {
+                    "store_name": "Shared Store",
+                    "company": "Jensen Stores",
+                    "store_location": "Mikocheni",
+                    "store_supervisor": ["keeper-alpha", "keeper-beta"],
+                }
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertCountEqual(response.data["store_supervisor"], ["keeper-alpha", "keeper-beta"])
+        store = Store.objects.get(store_name="Shared Store")
+        self.assertEqual(store.store_supervisor.count(), 2)
+
+    def test_create_store_accepts_single_supervisor_string(self):
+        response = self.client.post(
+            reverse("store"),
+            {
+                "store": {
+                    "store_name": "Solo Store",
+                    "company": "Jensen Stores",
+                    "store_location": "Kijitonyama",
+                    "store_supervisor": "keeper-alpha",
+                }
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["store_supervisor"], ["keeper-alpha"])

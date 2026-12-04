@@ -21,6 +21,7 @@ from rest_framework.status import *
 from django.db.models import F
 from .serializers import *
 from user_management.permissions import *
+from order_management.serializers import wants_storekeeper_scope
 from rest_framework.response import Response
 from rest_framework import status
 from store_management.swagger import (
@@ -117,7 +118,7 @@ class GoodsTypeRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
 
 
 class StoreListCreateAPIView(ListCreateAPIView):
-    queryset = Store.objects.all().order_by("-id")
+    queryset = Store.objects.all().prefetch_related("store_supervisor").order_by("-id")
     serializer_class = StoreSerializer
     authentication_classes = [BasicAuthentication, TokenAuthentication]
     permission_classes = [IsAuthenticated, IsShopOwner]
@@ -133,6 +134,8 @@ class StoreListCreateAPIView(ListCreateAPIView):
     def get(self, request, *args, **kwargs):
         user_company = request.user.user_company
         filtered_data = self.get_queryset().filter(company=user_company)
+        if wants_storekeeper_scope(request):
+            filtered_data = filtered_data.filter(store_supervisor=request.user)
         serializer = self.serializer_class(filtered_data, many=True)
         serialized_data = serializer.data
         return Response({"count": len(serialized_data), "result": serialized_data})
@@ -149,11 +152,17 @@ class StoreListCreateAPIView(ListCreateAPIView):
 
 
 class StoreRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
-    queryset = Store.objects.all().order_by("-id")
+    queryset = Store.objects.all().prefetch_related("store_supervisor").order_by("-id")
     serializer_class = StoreSerializer
     authentication_classes = [BasicAuthentication, TokenAuthentication]
     permission_classes = [IsAuthenticated, IsShopOwner]
     lookup_field = "id"
+
+    def get_queryset(self):
+        company = getattr(self.request.user, "user_company", None)
+        if company is None:
+            return self.queryset.none()
+        return self.queryset.filter(company=company)
 
 
 class GoodsListCreateAPIView(ListCreateAPIView):
@@ -173,6 +182,8 @@ class GoodsListCreateAPIView(ListCreateAPIView):
     def get(self, request, *args, **kwargs):
         user_company = request.user.user_company
         stores = Store.objects.filter(company=user_company)
+        if wants_storekeeper_scope(request):
+            stores = stores.filter(store_supervisor=request.user)
         filtered_data = self.get_queryset().filter(store__in=stores)
         serializer = self.serializer_class(filtered_data, many=True)
         serialized_data = serializer.data
@@ -478,6 +489,7 @@ class SalesReturnListCreateAPIView(ListCreateAPIView):
     serializer_class = SalesReturnSerializer
     permission_classes = [IsAuthenticated, IsShopKeeper]
     authentication_classes = [BasicAuthentication, TokenAuthentication]
+    required_permissions = ["order_management.view_order"]
 
     def get_queryset(self):
         return self.queryset.filter(goods_order__goods__store__company=self.request.user.user_company)
@@ -492,6 +504,35 @@ class SalesReturnRetrieveAPIView(RetrieveAPIView):
 
     def get_queryset(self):
         return self.queryset.filter(goods_order__goods__store__company=self.request.user.user_company)
+
+
+class PurchasePaymentListCreateAPIView(ListCreateAPIView):
+    queryset = PurchasePayment.objects.all().select_related("purchase_order", "recorded_by").order_by("-id")
+    serializer_class = PurchasePaymentSerializer
+    authentication_classes = [BasicAuthentication, TokenAuthentication]
+    permission_classes = [IsAuthenticated, IsShopOwner]
+    required_permissions_by_method = {
+        "GET": ["stock_management.view_purchaseorder"],
+        "POST": ["stock_management.change_purchaseorder"],
+    }
+
+    def get_queryset(self):
+        queryset = self.queryset.filter(purchase_order__store__company=self.request.user.user_company)
+        purchase_id = self.request.query_params.get("purchase_order")
+        if purchase_id:
+            queryset = queryset.filter(purchase_order_id=purchase_id)
+        return queryset
+
+
+class PurchaseReturnListCreateAPIView(ListCreateAPIView):
+    queryset = PurchaseReturn.objects.all().order_by("-id")
+    serializer_class = PurchaseReturnSerializer
+    permission_classes = [IsAuthenticated, IsShopKeeper]
+    authentication_classes = [BasicAuthentication, TokenAuthentication]
+    required_permissions = ["stock_management.view_purchaseorder"]
+
+    def get_queryset(self):
+        return self.queryset.filter(purchase_item__purchase_order__store__company=self.request.user.user_company)
 
 
 class StockTransferListCreateAPIView(ListCreateAPIView):

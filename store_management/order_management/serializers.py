@@ -8,6 +8,8 @@ from django.db import transaction
 from datetime import date
 from django.utils import timezone
 from stock_management import serializers as stock_serializer
+from stock_management.fifo import allocate_sale, restore_sale
+from stock_management.models import SalesReturn, CustomerCredit
 from store_management.audit import create_audit_log
 from user_management.role_permissions import sync_user_group_permissions
 
@@ -42,15 +44,48 @@ def is_storekeeper_user(user):
     )
 
 
-def get_visible_order_queryset_for_user(user, queryset=None):
+def is_salesperson_user(user):
+    return bool(
+        getattr(user, "is_authenticated", False)
+        and user.groups.filter(name__iexact="salesperson").exists()
+    )
+
+
+def client_role_scope(request):
+    if request is None:
+        return ""
+    raw = request.query_params.get("scope") or request.headers.get("X-App-Role") or ""
+    return str(raw).strip().lower()
+
+
+def wants_storekeeper_scope(request, user=None):
+    actor = user if user is not None else getattr(request, "user", None)
+    if not is_storekeeper_user(actor):
+        return False
+    scope = client_role_scope(request)
+    if scope in {"salesman", "salesperson", "sales"}:
+        # Dual-role accounts can open the salesman app without the
+        # storekeeper issuing filter. Storekeeper-only users cannot.
+        return not is_salesperson_user(actor)
+    return True
+
+
+def get_visible_order_queryset_for_user(user, queryset=None, request=None):
     base_queryset = queryset if queryset is not None else Order.objects.all()
     company = getattr(user, "user_company", None)
     if company is None:
         return base_queryset.none()
 
     scoped = base_queryset.filter(creator__user_company=company).distinct()
-    if is_storekeeper_user(user):
-        return scoped.filter(order_goods__goods__store__store_supervisor=user).distinct()
+    if wants_storekeeper_scope(request, user):
+        return scoped.filter(
+            order_goods__goods__store__store_supervisor=user,
+            authorization_status__in=[
+                OrderAuthorizationStatus.APPROVED,
+                OrderAuthorizationStatus.PARTIALLY_PAID,
+                OrderAuthorizationStatus.PAID,
+            ],
+        ).distinct()
     return scoped
 
 
@@ -75,13 +110,27 @@ def calculate_order_total(order):
     order_total = GoodsOrder.objects.filter(order=order).aggregate(
         total=Sum(F("price") * F("goods_quantity"))
     )["total"] or 0
-    return float(order_total - order.order_discount)
+    returned_value = SalesReturn.objects.filter(goods_order__order=order).aggregate(
+        total=Sum(F("returned_quantity") * F("goods_order__price"))
+    )["total"] or 0
+    return max(float(order_total - order.order_discount - returned_value), 0)
 
 
 def calculate_completed_payments(order):
-    return float(
-        order.payments.filter(status="completed").aggregate(total=Sum("amount"))["total"] or 0
-    )
+    completed = order.payments.filter(status="completed").aggregate(total=Sum("amount"))["total"] or 0
+    refunded = order.payments.filter(status="refunded").aggregate(total=Sum("amount"))["total"] or 0
+    return float(completed - refunded)
+
+
+def customer_credit_balance(order):
+    credits = CustomerCredit.objects.filter(company_id=order.creator.user_company_id)
+    if order.customer_id:
+        credits = credits.filter(customer_id=order.customer_id)
+    elif (order.customer_name or "").strip():
+        credits = credits.filter(customer__isnull=True, customer_name__iexact=order.customer_name.strip())
+    else:
+        return 0
+    return float(credits.aggregate(total=Sum("amount"))["total"] or 0)
 
 
 def sync_order_payment_status(order, actor=None):
@@ -116,6 +165,7 @@ class GoodsOrderReadSerializer(serializers.Serializer):
         store = goods.store if goods is not None and getattr(goods, "store_id", None) else None
         price = instance.price or 0
         quantity = instance.goods_quantity or 0
+        returned_quantity = instance.sales_returns.aggregate(total=Sum("returned_quantity"))["total"] or 0
         returned_instance = {
             "id": instance.id,
             "goods": goods.id if goods is not None else None,
@@ -123,11 +173,30 @@ class GoodsOrderReadSerializer(serializers.Serializer):
             "goods_number": goods.goods_number if goods is not None else None,
             "store_name": store.store_name if store is not None else None,
             "goods_quantity": quantity,
+            "returned_quantity": returned_quantity,
+            "returnable_quantity": max(quantity - returned_quantity, 0) if instance.issued_status else 0,
             "price": price,
             "issued_status": instance.issued_status,
             "issuer": instance.issuer.username if instance.issuer_id else None,
             "sum_per_goods": price * quantity,
+            "cost_allocations": [],
         }
+        if instance.issued_status:
+            returned_instance["cost_allocations"] = [
+                {
+                    "quantity": allocation.quantity,
+                    "unit_cost": allocation.unit_cost,
+                    "purchase_order": (
+                        allocation.lot.purchase_item.purchase_order_id
+                        if allocation.lot.purchase_item_id
+                        else None
+                    ),
+                    "source": allocation.lot.source,
+                }
+                for allocation in instance.cost_allocations.select_related(
+                    "lot__purchase_item"
+                )
+            ]
         return returned_instance
 
     # end def
@@ -190,6 +259,14 @@ class OrderSerializer(serializers.ModelSerializer):
 
         self._normalize_customer_fields(attrs, creator=creator)
 
+        on_credit = attrs.get("on_credit", getattr(self.instance, "on_credit", False))
+        customer = attrs.get("customer", getattr(self.instance, "customer", None))
+        customer_name = attrs.get("customer_name", getattr(self.instance, "customer_name", None))
+        if on_credit and customer is None and not (customer_name or "").strip():
+            raise serializers.ValidationError(
+                {"customer_name": "A customer is required before goods can be sold on credit."}
+            )
+
         try:
             orders = attrs["order_goods"]
         except:
@@ -229,6 +306,7 @@ class OrderSerializer(serializers.ModelSerializer):
         creator = validated_data["creator"]
         customer = validated_data.pop("customer", None)
         customer_name = validated_data.pop("customer_name", None)
+        on_credit = validated_data.pop("on_credit", False)
         try:
             order_discount = validated_data.pop("order_discount")
         except:
@@ -242,6 +320,7 @@ class OrderSerializer(serializers.ModelSerializer):
                 order_caption=caption,
                 order_discount=order_discount,
                 authorization_status=authorization_status,
+                on_credit=on_credit,
             )
             goods_handler = []
             for o_goods in order_goods:
@@ -333,6 +412,7 @@ class OrderSerializer(serializers.ModelSerializer):
                     customer_name = validated_data.get("customer_name", instance.customer_name)
                     instance.customer_name = str(customer_name).strip() or None if customer_name is not None else None
             instance.order_discount = validated_data.get("order_discount", instance.order_discount)
+            instance.on_credit = validated_data.get("on_credit", instance.on_credit)
             instance.save()
 
             create_audit_log(
@@ -365,7 +445,7 @@ class OrderSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         request = self.context.get("request")
         user = getattr(request, "user", None)
-        if user is not None and is_storekeeper_user(user):
+        if wants_storekeeper_scope(request, user):
             allowed_ids = set(
                 instance.order_goods.filter(goods__store__store_supervisor=user).values_list("id", flat=True)
             )
@@ -394,7 +474,8 @@ class GoodsOrderSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         actor = getattr(request, "user", None)
         if actor is not None and is_storekeeper_user(actor):
-            if instance.goods.store.store_supervisor_id != actor.id:
+            store = instance.goods.store
+            if store is None or not store.store_supervisor.filter(pk=actor.id).exists():
                 raise PermissionDenied("You can only issue goods for your assigned store.")
 
         # Extract goods_issue data from validated_data
@@ -411,27 +492,28 @@ class GoodsOrderSerializer(serializers.ModelSerializer):
                 instance.issued_status = issued_status
                 instance.goods_quantity = goods_issue_data.get('goods_quantity', instance.goods_quantity)
 
-                # Update stock quantity based on the issued_status change
-                if instance.issued_status:
-                    goods=stock_serializer.GoodsSerializer(get_object_or_404(Goods,id=instance.goods.id)).data
-                    
-                    if instance.goods_quantity <= goods['goods_quantity']:
-                        quantity = -instance.goods_quantity
-                    else:
-                        raise ValueError("The number exceed the amount available")
-                    
-                    instance.issuer=issuer
-                else:
-                    quantity = instance.goods_quantity
-                
-                # Serialize stock update data and save it
-                stock_data = {'updated_by':instance.issuer.id,'goods': instance.goods.id, 'quantity_added': quantity,'goods_update_reason':'issued_order'}
-                stock_serial = stock_serializer.UpdateStockSerializer(data=stock_data)
-                
-                if stock_serial.is_valid():
-                    stock_serial.save(authorized_by=instance.issuer)
+                with transaction.atomic():
+                    # Update stock quantity based on the issued_status change
+                    if instance.issued_status:
+                        locked_goods = Goods.objects.select_for_update().get(id=instance.goods_id)
+                        if instance.goods_quantity > locked_goods.goods_quantity:
+                            raise ValueError("The number exceed the amount available")
 
-                instance.save()
+                        quantity = -instance.goods_quantity
+                        instance.issuer=issuer
+                        allocate_sale(instance)
+                    else:
+                        quantity = instance.goods_quantity
+                        restore_sale(instance)
+
+                    # Serialize stock update data and save it
+                    stock_data = {'updated_by':instance.issuer.id,'goods': instance.goods.id, 'quantity_added': quantity,'goods_update_reason':'issued_order'}
+                    stock_serial = stock_serializer.UpdateStockSerializer(data=stock_data)
+
+                    if stock_serial.is_valid(raise_exception=True):
+                        stock_serial.save(authorized_by=instance.issuer)
+
+                    instance.save()
                 # Update order issued status based on all items' issued_status in the order
                 order = instance.order
                 order.issued_status = all(item.issued_status for item in order.order_goods.all())
@@ -498,6 +580,7 @@ class DeleteOrderSerializer(serializers.Serializer):
 
                 for goods in order_goods:
                     if goods.issued_status:
+                        restore_sale(goods)
                         goods_to_be_updated.append(
                             stock_serializer.GoodsUpdate(
                                 goods=goods.goods,
@@ -589,6 +672,12 @@ class PaymentSerializer(serializers.ModelSerializer):
         }:
             raise serializers.ValidationError({"order": "Payments cannot be recorded for rejected or cancelled orders."})
 
+        method = attrs.get("method", "dummy")
+        if status == "completed" and method == "credit":
+            balance = customer_credit_balance(order)
+            if amount > balance:
+                raise serializers.ValidationError({"amount": "This customer does not have enough credit."})
+
         if status == "completed":
             existing_paid = calculate_completed_payments(order)
             total = calculate_order_total(order)
@@ -610,6 +699,15 @@ class PaymentSerializer(serializers.ModelSerializer):
                 **validated_data,
             )
             if payment.status == "completed":
+                if payment.method == "credit":
+                    CustomerCredit.objects.create(
+                        company=payment.order.creator.user_company,
+                        customer=payment.order.customer,
+                        customer_name=payment.order.customer_name,
+                        amount=-payment.amount,
+                        order=payment.order,
+                        note="Credit used on an order",
+                    )
                 sync_order_payment_status(payment.order, actor=actor)
 
             create_audit_log(
@@ -623,6 +721,81 @@ class PaymentSerializer(serializers.ModelSerializer):
             )
 
         return payment
+
+
+class ExpenseSerializer(serializers.ModelSerializer):
+    recorded_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
+    company = serializers.SlugRelatedField(slug_field="company_name", read_only=True)
+    store_name = serializers.CharField(source="store.store_name", read_only=True, allow_null=True)
+
+    class Meta:
+        model = Expense
+        fields = "__all__"
+        read_only_fields = ["company", "recorded_by", "date_added"]
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        company = request.user.user_company if request else None
+        amount = attrs.get("amount", getattr(self.instance, "amount", None))
+        store = attrs.get("store", getattr(self.instance, "store", None))
+        title = (attrs.get("title") or getattr(self.instance, "title", "") or "").strip()
+
+        if amount is None or amount <= 0:
+            raise serializers.ValidationError({"amount": "Expense amount must be greater than zero."})
+        if not title:
+            raise serializers.ValidationError({"title": "Add a short title for this expense."})
+        if store and company and store.company_id != company.id:
+            raise serializers.ValidationError({"store": "This store does not belong to your company."})
+
+        attrs["title"] = title
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context.get("request")
+        acting_user = request.user if request else None
+        expense = Expense.objects.create(
+            company=acting_user.user_company,
+            recorded_by=acting_user,
+            **validated_data,
+        )
+        create_audit_log(
+            actor=acting_user,
+            company=acting_user.user_company if acting_user else None,
+            action="expense.created",
+            entity_type="Expense",
+            entity_id=expense.id,
+            description="Business expense recorded",
+            payload={
+                "title": expense.title,
+                "category": expense.category,
+                "amount": expense.amount,
+                "method": expense.method,
+                "expense_date": expense.expense_date.isoformat() if expense.expense_date else None,
+            },
+        )
+        return expense
+
+    def update(self, instance, validated_data):
+        request = self.context.get("request")
+        acting_user = request.user if request else None
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save()
+        create_audit_log(
+            actor=acting_user,
+            company=acting_user.user_company if acting_user else None,
+            action="expense.updated",
+            entity_type="Expense",
+            entity_id=instance.id,
+            description="Business expense updated",
+            payload={
+                "title": instance.title,
+                "category": instance.category,
+                "amount": instance.amount,
+                "method": instance.method,
+            },
+        )
+        return instance
 
 
 class AuditLogSerializer(serializers.ModelSerializer):

@@ -2,6 +2,7 @@ import csv
 import io
 from datetime import datetime
 from rest_framework import serializers
+from django.contrib.auth import get_user_model
 from .models import *
 from django.db.models import F, Q,Sum
 from order_management.models import Order, GoodsOrder
@@ -10,6 +11,52 @@ from user_management.models import Company
 from django.db import transaction
 from django.utils import timezone
 from store_management.audit import create_audit_log
+from .fifo import consume_lots, receive_purchase_item, release_purchase_lot, restore_returned_quantity, transfer_lots
+
+
+def resolve_store_supervisors(raw):
+    User = get_user_model()
+    if raw is None:
+        names = []
+    elif isinstance(raw, str):
+        names = [part.strip() for part in raw.replace(";", ",").split(",") if part.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        names = []
+        for item in raw:
+            if item in (None, ""):
+                continue
+            names.extend(
+                part.strip()
+                for part in str(item).replace(";", ",").split(",")
+                if part.strip()
+            )
+    else:
+        names = [str(raw).strip()] if str(raw).strip() else []
+
+    if not names:
+        raise serializers.ValidationError(
+            {"store_supervisor": "Select at least one storekeeper."}
+        )
+
+    seen = set()
+    supervisors = []
+    missing = []
+    for name in names:
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            supervisors.append(User.objects.get(username__iexact=name))
+        except User.DoesNotExist:
+            missing.append(name)
+
+    if missing:
+        raise serializers.ValidationError(
+            {"store_supervisor": "Selected supervisor does not exist."}
+        )
+    return supervisors
+
 
 class StoreSerializer(serializers.ModelSerializer):
     """
@@ -18,7 +65,11 @@ class StoreSerializer(serializers.ModelSerializer):
     store_name = serializers.CharField(max_length=150, read_only=True)
     company = serializers.SlugRelatedField(slug_field='company_name', read_only=True)
     store_location = serializers.CharField(max_length=150, read_only=True)
-    store_supervisor = serializers.SlugRelatedField(slug_field='username', read_only=True)
+    store_supervisor = serializers.SlugRelatedField(
+        slug_field="username",
+        many=True,
+        read_only=True,
+    )
     added_by = serializers.SlugRelatedField(slug_field='username', read_only=True)
     date_added = serializers.DateTimeField(read_only=True)
     store = serializers.JSONField(write_only=True)
@@ -31,13 +82,9 @@ class StoreSerializer(serializers.ModelSerializer):
         added_by = validated_data['added_by']
         validated_data = validated_data['store']
         company_name = str(validated_data.pop('company')).strip()
-        store_supervisor = str(validated_data.pop('store_supervisor')).strip()
-        try:
-            supervisor = get_user_model().objects.get(username__iexact=store_supervisor)
-        except get_user_model().DoesNotExist as exc:
-            raise serializers.ValidationError(
-                {"store_supervisor": "Selected supervisor does not exist."}
-            ) from exc
+        supervisors = resolve_store_supervisors(
+            validated_data.pop("store_supervisors", validated_data.pop("store_supervisor", None))
+        )
         
         try:
             company = Company.objects.get(company_name__iexact=company_name)
@@ -52,25 +99,23 @@ class StoreSerializer(serializers.ModelSerializer):
         if Store.objects.filter(store_name=validated_data['store_name']).exists():
             raise serializers.ValidationError({"store_name": "store name already in use by another store"})
         
-        store = Store(store_supervisor=supervisor, company=company, added_by=added_by, **validated_data)
+        store = Store(company=company, added_by=added_by, **validated_data)
         store.save()
+        store.store_supervisor.set(supervisors)
         return store
     
     def update(self, instance, validated_data):
-        validated_data = validated_data['store']
-        instance.store_name = validated_data.get('store_name', instance.store_name)
-        instance.store_location = validated_data.get("store_location", instance.store_location)
-        store_supervisor = validated_data.get("store_supervisor")
-        if store_supervisor is not None:
-            store_supervisor = str(store_supervisor).strip()
-            if store_supervisor:
-                try:
-                    supervisor = get_user_model().objects.get(username__iexact=store_supervisor)
-                except get_user_model().DoesNotExist as exc:
-                    raise serializers.ValidationError(
-                        {"store_supervisor": "Selected supervisor does not exist."}
-                    ) from exc
-                instance.store_supervisor = supervisor
+        payload = validated_data.get("store") or {}
+        new_name = payload.get("store_name", instance.store_name)
+        if new_name and Store.objects.filter(store_name=new_name).exclude(id=instance.id).exists():
+            raise serializers.ValidationError(
+                {"store_name": "store name already in use by another store"}
+            )
+        instance.store_name = new_name or instance.store_name
+        instance.store_location = payload.get("store_location", instance.store_location)
+        raw_supervisors = payload.get("store_supervisors", payload.get("store_supervisor"))
+        if raw_supervisors is not None:
+            instance.store_supervisor.set(resolve_store_supervisors(raw_supervisors))
         instance.save()
         return instance
 
@@ -86,6 +131,9 @@ class SupplierSerializer(serializers.ModelSerializer):
 
 class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     line_total = serializers.SerializerMethodField(read_only=True)
+    quantity_remaining = serializers.SerializerMethodField(read_only=True)
+    goods_number = serializers.CharField(source="goods.goods_number", read_only=True)
+    goods_name = serializers.CharField(source="goods.goods_name", read_only=True)
 
     class Meta:
         model = PurchaseOrderItem
@@ -95,6 +143,38 @@ class PurchaseOrderItemSerializer(serializers.ModelSerializer):
     def get_line_total(self, obj):
         return obj.quantity * obj.unit_cost
 
+    def get_quantity_remaining(self, obj):
+        total = obj.stock_lots.aggregate(total=Sum("quantity_remaining"))["total"]
+        if total is None:
+            return obj.quantity if getattr(obj.purchase_order, "status", "") != "received" else 0
+        return total
+
+
+def purchase_order_total(purchase):
+    return float(
+        purchase.items.aggregate(total=Sum(F("quantity") * F("unit_cost")))["total"] or 0
+    )
+
+
+def purchase_order_paid(purchase):
+    return float(
+        purchase.payments.filter(status="completed").aggregate(total=Sum("amount"))["total"] or 0
+    )
+
+
+def purchase_order_bill_returns(purchase):
+    return float(
+        PurchaseReturn.objects.filter(
+            purchase_item__purchase_order=purchase,
+            settlement="bill",
+        ).aggregate(total=Sum("amount"))["total"]
+        or 0
+    )
+
+
+def purchase_order_outstanding(purchase):
+    return max(purchase_order_total(purchase) - purchase_order_paid(purchase) - purchase_order_bill_returns(purchase), 0)
+
 
 class PurchaseOrderSerializer(serializers.ModelSerializer):
     supplier = serializers.PrimaryKeyRelatedField(queryset=Supplier.objects.all())
@@ -102,11 +182,23 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
     items = PurchaseOrderItemSerializer(many=True, required=False)
     created_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
     authorized_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
+    total_amount = serializers.SerializerMethodField(read_only=True)
+    amount_paid = serializers.SerializerMethodField(read_only=True)
+    outstanding_balance = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = PurchaseOrder
         fields = "__all__"
         read_only_fields = ["created_by", "authorized_by", "received_at", "date_added"]
+
+    def get_total_amount(self, instance):
+        return round(purchase_order_total(instance), 2)
+
+    def get_amount_paid(self, instance):
+        return round(purchase_order_paid(instance), 2)
+
+    def get_outstanding_balance(self, instance):
+        return round(purchase_order_outstanding(instance), 2)
 
     def validate(self, attrs):
         request = self.context.get("request")
@@ -150,20 +242,9 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         if purchase_order.status == "received" and purchase_order.received_at is not None:
             return purchase_order
 
+        received_at = timezone.now()
         for item in purchase_order.items.select_related("goods").all():
-            goods = Goods.objects.select_for_update().get(id=item.goods_id)
-            quantity_available = goods.goods_quantity
-            goods.goods_quantity = quantity_available + item.quantity
-            goods.buying_price = item.unit_cost
-            goods.save()
-            GoodsUpdate.objects.create(
-                goods=goods,
-                updated_by=acting_user,
-                authorized_by=acting_user,
-                quantity_available=quantity_available,
-                quantity_added=item.quantity,
-                goods_update_reason="purchase_order_receipt",
-            )
+            receive_purchase_item(item, received_at, acting_user)
 
         purchase_order.status = "received"
         purchase_order.authorized_by = acting_user
@@ -222,6 +303,7 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             instance.supplier = validated_data.get("supplier", instance.supplier)
             instance.store = validated_data.get("store", instance.store)
             instance.notes = validated_data.get("notes", instance.notes)
+            instance.on_credit = validated_data.get("on_credit", instance.on_credit)
             instance.status = new_status
             instance.save()
 
@@ -239,6 +321,56 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             )
 
         return instance
+
+
+class PurchasePaymentSerializer(serializers.ModelSerializer):
+    purchase_order = serializers.PrimaryKeyRelatedField(queryset=PurchaseOrder.objects.all())
+    recorded_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
+
+    class Meta:
+        model = PurchasePayment
+        fields = "__all__"
+        read_only_fields = ["recorded_by", "paid_at", "date_added"]
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        company = request.user.user_company if request else None
+        purchase = attrs["purchase_order"]
+        amount = attrs.get("amount") or 0
+        status = attrs.get("status") or "completed"
+
+        if amount <= 0:
+            raise serializers.ValidationError({"amount": "Payment amount must be greater than zero."})
+        if company and purchase.store.company_id != company.id:
+            raise serializers.ValidationError({"purchase_order": "This purchase does not belong to your company."})
+        if not purchase.on_credit:
+            raise serializers.ValidationError({"purchase_order": "Payments are recorded on credit purchases."})
+        if status == "completed" and amount > purchase_order_outstanding(purchase) + 0.01:
+            raise serializers.ValidationError({"amount": "This payment is more than the amount still owed."})
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context.get("request")
+        acting_user = request.user if request else None
+        payment = PurchasePayment.objects.create(
+            recorded_by=acting_user,
+            paid_at=timezone.now(),
+            **validated_data,
+        )
+        create_audit_log(
+            actor=acting_user,
+            company=acting_user.user_company if acting_user else None,
+            action="purchase_payment.created",
+            entity_type="PurchasePayment",
+            entity_id=payment.id,
+            description="Purchase payment recorded",
+            payload={
+                "purchase_order": payment.purchase_order_id,
+                "amount": payment.amount,
+                "method": payment.method,
+            },
+        )
+        return payment
 
 
 class LeakageSerializer(serializers.ModelSerializer):
@@ -269,19 +401,20 @@ class LeakageSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         goods = validated_data.get("goods")
         amount_broken = validated_data.get("amount_broken")
-        
-        goods_update = UpdateStockSerializer(
+
+        with transaction.atomic():
+            locked_goods = Goods.objects.select_for_update().get(id=goods.id)
+            consume_lots(locked_goods, amount_broken)
+            goods_update = UpdateStockSerializer(
                 data={
-                    
-                        "goods":goods.id,
-                        "quantity_added": -amount_broken,
-                        "goods_update_reason":"broken_stock"
-                    
-                    }
-                )
-        if goods_update.is_valid(raise_exception=True):
-                goods_update.save(updated_by=self.context.get('request').user)
-        return super().create(validated_data)
+                    "goods": goods.id,
+                    "quantity_added": -amount_broken,
+                    "goods_update_reason": "broken_stock",
+                }
+            )
+            if goods_update.is_valid(raise_exception=True):
+                goods_update.save(updated_by=self.context.get("request").user)
+            return super().create(validated_data)
     
 
 class CompanyScopedGoodsTypeField(serializers.SlugRelatedField):
@@ -643,17 +776,31 @@ class SalesReturnSerializer(serializers.ModelSerializer):
     goods_order = serializers.PrimaryKeyRelatedField(queryset=GoodsOrder.objects.all())
     returned_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
     authorized_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
+    settlement = serializers.ChoiceField(
+        choices=["refund", "credit", "balance"],
+        required=False,
+        default="balance",
+    )
+    outcome = serializers.ChoiceField(
+        choices=["equivalent", "leakage"],
+        required=False,
+        default="equivalent",
+    )
 
     class Meta:
         model = SalesReturn
         fields = "__all__"
-        read_only_fields = ["returned_by", "authorized_by", "date_added"]
+        read_only_fields = ["returned_by", "authorized_by", "date_added", "goods_value", "amount"]
 
     def validate(self, attrs):
         request = self.context.get("request")
         company = request.user.user_company if request else None
         goods_order = attrs["goods_order"]
         returned_quantity = attrs["returned_quantity"]
+        settlement = attrs.get("settlement") or "balance"
+        outcome = attrs.get("outcome") or "equivalent"
+        if outcome not in ("equivalent", "leakage"):
+            raise serializers.ValidationError({"outcome": "Choose equivalent stock or leakage."})
 
         if company and goods_order.goods.store.company_id != company.id:
             raise serializers.ValidationError({"goods_order": "This order item does not belong to your company."})
@@ -665,6 +812,22 @@ class SalesReturnSerializer(serializers.ModelSerializer):
         if previous_returns + returned_quantity > goods_order.goods_quantity:
             raise serializers.ValidationError({"returned_quantity": "Return quantity exceeds the sold quantity."})
 
+        goods_value = returned_quantity * (goods_order.price or 0)
+        order = goods_order.order
+        paid = order_serializers.calculate_completed_payments(order)
+        new_total = max(order_serializers.calculate_order_total(order) - goods_value, 0)
+        money_due = round(min(goods_value, max(paid - new_total, 0)), 2)
+        if money_due > 0 and settlement not in ("refund", "credit"):
+            raise serializers.ValidationError({"settlement": "Choose a refund or customer credit for the money already paid."})
+        if money_due <= 0:
+            settlement = "balance"
+        if settlement == "credit" and not order.customer_id and not (order.customer_name or "").strip():
+            raise serializers.ValidationError({"settlement": "A customer is required before credit can be stored."})
+
+        attrs["settlement"] = settlement
+        attrs["outcome"] = outcome
+        attrs["goods_value"] = round(goods_value, 2)
+        attrs["amount"] = money_due if settlement in ("refund", "credit") else 0
         return attrs
 
     def create(self, validated_data):
@@ -672,12 +835,17 @@ class SalesReturnSerializer(serializers.ModelSerializer):
         acting_user = request.user if request else None
         goods_order = validated_data["goods_order"]
         returned_quantity = validated_data["returned_quantity"]
+        settlement = validated_data.get("settlement") or "balance"
+        outcome = validated_data.get("outcome") or "equivalent"
+        amount = validated_data.get("amount") or 0
+        goods_value = validated_data.get("goods_value") or 0
 
         with transaction.atomic():
             goods = Goods.objects.select_for_update().get(id=goods_order.goods_id)
             quantity_available = goods.goods_quantity
             goods.goods_quantity = quantity_available + returned_quantity
             goods.save()
+            restore_returned_quantity(goods_order, returned_quantity)
 
             sales_return = SalesReturn.objects.create(
                 returned_by=acting_user,
@@ -694,6 +862,53 @@ class SalesReturnSerializer(serializers.ModelSerializer):
                 goods_update_reason="sales_return",
             )
 
+            if outcome == "leakage":
+                consume_lots(goods, returned_quantity)
+                leakage_update = UpdateStockSerializer(
+                    data={
+                        "goods": goods.id,
+                        "quantity_added": -returned_quantity,
+                        "goods_update_reason": "broken_stock",
+                        "updated_by": acting_user.id,
+                    },
+                    context={"request": request},
+                )
+                leakage_update.is_valid(raise_exception=True)
+                leakage_update.save()
+                summary = (validated_data.get("return_reason") or "").strip()
+                Leakage.objects.create(
+                    goods=goods,
+                    amount_broken=returned_quantity,
+                    leakage_summary=(summary or f"Returned on order {goods_order.order_id} and written off")[:150],
+                    added_by=acting_user,
+                )
+
+            order = goods_order.order
+            if settlement == "refund" and amount > 0:
+                order_serializers.Payment.objects.create(
+                    order=order,
+                    amount=amount,
+                    method=validated_data.get("refund_method") or "cash",
+                    status="refunded",
+                    currency="TZS",
+                    note=f"Refund for return of {returned_quantity} x {goods.goods_name}",
+                    recorded_by=acting_user,
+                    approved_by=acting_user,
+                    paid_at=timezone.now(),
+                )
+            elif settlement == "credit" and amount > 0:
+                CustomerCredit.objects.create(
+                    company=goods.store.company,
+                    customer=order.customer,
+                    customer_name=order.customer_name,
+                    amount=amount,
+                    sales_return=sales_return,
+                    order=order,
+                    note=f"Credit for returned goods worth TZS {goods_value:,.2f}",
+                )
+
+            order_serializers.sync_order_payment_status(order, actor=acting_user)
+
             create_audit_log(
                 actor=acting_user,
                 company=acting_user.user_company if acting_user else None,
@@ -701,10 +916,104 @@ class SalesReturnSerializer(serializers.ModelSerializer):
                 entity_type="SalesReturn",
                 entity_id=sales_return.id,
                 description="Sales return created",
-                payload={"goods_order": goods_order.id, "returned_quantity": returned_quantity},
+                payload={
+                    "goods_order": goods_order.id,
+                    "returned_quantity": returned_quantity,
+                    "settlement": settlement,
+                    "outcome": outcome,
+                    "goods_value": goods_value,
+                    "amount": amount,
+                },
             )
 
         return sales_return
+
+
+class PurchaseReturnSerializer(serializers.ModelSerializer):
+    purchase_item = serializers.PrimaryKeyRelatedField(queryset=PurchaseOrderItem.objects.all())
+    returned_by = serializers.SlugRelatedField(slug_field="username", read_only=True)
+
+    class Meta:
+        model = PurchaseReturn
+        fields = "__all__"
+        read_only_fields = ["returned_by", "date_added", "unit_cost", "amount"]
+
+    def validate(self, attrs):
+        request = self.context.get("request")
+        company = request.user.user_company if request else None
+        item = attrs["purchase_item"]
+        quantity = attrs["quantity"]
+        settlement = attrs.get("settlement")
+
+        if company and item.purchase_order.store.company_id != company.id:
+            raise serializers.ValidationError({"purchase_item": "This purchase does not belong to your company."})
+        if item.purchase_order.status != "received":
+            raise serializers.ValidationError({"purchase_item": "Only a received purchase can be returned."})
+        if settlement not in ("cash", "bill"):
+            raise serializers.ValidationError({"settlement": "Choose cash from the supplier or a lower bill."})
+
+        lot = (
+            StockLot.objects.filter(purchase_item=item, quantity_remaining__gt=0)
+            .order_by("received_at", "id")
+            .first()
+        )
+        if lot is None or quantity > lot.quantity_remaining:
+            raise serializers.ValidationError({"quantity": "Only unsold units from this purchase can be returned."})
+        if quantity > (item.goods.goods_quantity or 0):
+            raise serializers.ValidationError({"quantity": "The store does not have that many units on hand."})
+
+        attrs["unit_cost"] = lot.unit_cost or 0
+        attrs["amount"] = round(quantity * (lot.unit_cost or 0), 2)
+        return attrs
+
+    def create(self, validated_data):
+        request = self.context.get("request")
+        acting_user = request.user if request else None
+        item = validated_data["purchase_item"]
+        quantity = validated_data["quantity"]
+
+        with transaction.atomic():
+            lot = (
+                StockLot.objects.select_for_update()
+                .filter(purchase_item=item, quantity_remaining__gte=quantity)
+                .order_by("received_at", "id")
+                .first()
+            )
+            if lot is None:
+                raise serializers.ValidationError({"quantity": "Only unsold units from this purchase can be returned."})
+            release_purchase_lot(lot, quantity)
+            stock_update = UpdateStockSerializer(
+                data={
+                    "goods": item.goods_id,
+                    "updated_by": acting_user.id,
+                    "quantity_added": -quantity,
+                    "goods_update_reason": "purchase_return",
+                },
+                context={"request": request},
+            )
+            stock_update.is_valid(raise_exception=True)
+            stock_update.save()
+
+            purchase_return = PurchaseReturn.objects.create(
+                returned_by=acting_user,
+                **validated_data,
+            )
+            create_audit_log(
+                actor=acting_user,
+                company=acting_user.user_company if acting_user else None,
+                action="purchase_return.created",
+                entity_type="PurchaseReturn",
+                entity_id=purchase_return.id,
+                description="Purchase return created",
+                payload={
+                    "purchase_item": item.id,
+                    "quantity": quantity,
+                    "settlement": purchase_return.settlement,
+                    "amount": purchase_return.amount,
+                },
+            )
+
+        return purchase_return
 
 
 class StockTransferSerializer(serializers.ModelSerializer):
@@ -752,19 +1061,6 @@ class StockTransferSerializer(serializers.ModelSerializer):
 
         with transaction.atomic():
             source_goods = Goods.objects.select_for_update().get(id=goods.id)
-            quantity_available = source_goods.goods_quantity
-            source_goods.goods_quantity = quantity_available - quantity
-            source_goods.save()
-
-            GoodsUpdate.objects.create(
-                goods=source_goods,
-                updated_by=acting_user,
-                authorized_by=acting_user,
-                quantity_available=quantity_available,
-                quantity_added=-quantity,
-                goods_update_reason="store_transfer_out",
-            )
-
             target_goods = Goods.objects.select_for_update().filter(
                 store=to_store,
                 goods_number=source_goods.goods_number,
@@ -782,6 +1078,20 @@ class StockTransferSerializer(serializers.ModelSerializer):
                     restricted_price=source_goods.restricted_price,
                     alert_on_goods_quantity=source_goods.alert_on_goods_quantity,
                 )
+            transfer_lots(source_goods, target_goods, quantity)
+
+            quantity_available = source_goods.goods_quantity
+            source_goods.goods_quantity = quantity_available - quantity
+            source_goods.save()
+
+            GoodsUpdate.objects.create(
+                goods=source_goods,
+                updated_by=acting_user,
+                authorized_by=acting_user,
+                quantity_available=quantity_available,
+                quantity_added=-quantity,
+                goods_update_reason="store_transfer_out",
+            )
 
             target_available = target_goods.goods_quantity
             target_goods.goods_quantity = target_available + quantity

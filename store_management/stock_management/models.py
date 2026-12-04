@@ -1,5 +1,6 @@
 from django.db import models
 from django.utils.translation import gettext_lazy as _
+from django.utils import timezone
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from user_management.models import Company
@@ -42,7 +43,12 @@ class Store(models.Model):
     store_name=models.CharField(_("Store name"), max_length=150)
     company = models.ForeignKey(Company, verbose_name=_("store company"), related_name=_('store_company'), on_delete=models.DO_NOTHING, blank=True, null=True)
     store_location=models.CharField(_("Store location"), max_length=150)
-    store_supervisor=models.ForeignKey(get_user_model(), verbose_name=_("store supervisor"),related_name='store_keeper', on_delete=models.SET_NULL,blank=True, null=True)
+    store_supervisor = models.ManyToManyField(
+        get_user_model(),
+        verbose_name=_("store supervisors"),
+        related_name="store_keeper",
+        blank=True,
+    )
     added_by=models.ForeignKey(get_user_model(), verbose_name=_("User who added store"),related_name='store_adder', on_delete=models.DO_NOTHING,blank=True, null=True)
     date_added=models.DateTimeField(_("Date store registered"), auto_now=True)
 
@@ -129,6 +135,7 @@ class PurchaseOrder(models.Model):
         null=True,
     )
     status = models.CharField(_("purchase order status"), max_length=20, choices=STATUS_CHOICES, default="draft")
+    on_credit = models.BooleanField(_("bought on credit"), default=False)
     notes = models.TextField(_("notes"), blank=True, null=True)
     received_at = models.DateTimeField(_("received at"), blank=True, null=True)
     date_added = models.DateTimeField(_("date purchase order created"), auto_now=True)
@@ -139,6 +146,46 @@ class PurchaseOrder(models.Model):
 
     def __str__(self):
         return f"PO-{self.id} {self.supplier}"
+
+
+class PurchasePayment(models.Model):
+    METHOD_CHOICES = [
+        ("cash", "Cash"),
+        ("bank", "Bank"),
+        ("mobile_money", "Mobile money"),
+        ("card", "Card"),
+    ]
+    STATUS_CHOICES = [
+        ("completed", "Completed"),
+        ("void", "Void"),
+    ]
+
+    purchase_order = models.ForeignKey(
+        PurchaseOrder,
+        verbose_name=_("purchase order"),
+        related_name="payments",
+        on_delete=models.CASCADE,
+    )
+    amount = models.FloatField(_("amount"))
+    method = models.CharField(_("payment method"), max_length=30, choices=METHOD_CHOICES, default="cash")
+    status = models.CharField(_("payment status"), max_length=20, choices=STATUS_CHOICES, default="completed")
+    reference = models.CharField(_("payment reference"), max_length=100, blank=True, null=True)
+    note = models.CharField(_("note"), max_length=255, blank=True, null=True)
+    recorded_by = models.ForeignKey(
+        get_user_model(),
+        verbose_name=_("recorded by"),
+        related_name="purchase_payments_recorded",
+        on_delete=models.CASCADE,
+    )
+    paid_at = models.DateTimeField(_("paid at"), default=timezone.now)
+    date_added = models.DateTimeField(_("date added"), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _("Purchase payment")
+        verbose_name_plural = _("Purchase payments")
+
+    def __str__(self):
+        return f"PO-{self.purchase_order_id} {self.amount}"
 
 
 class PurchaseOrderItem(models.Model):
@@ -157,6 +204,59 @@ class PurchaseOrderItem(models.Model):
         return f"{self.goods} x {self.quantity}"
 
 
+class StockLot(models.Model):
+    SOURCE_CHOICES = [
+        ("purchase", "Purchase"),
+        ("opening", "Opening balance"),
+        ("transfer", "Transfer"),
+        ("return", "Return"),
+    ]
+
+    goods = models.ForeignKey(Goods, verbose_name=_("goods"), related_name="stock_lots", on_delete=models.CASCADE)
+    purchase_item = models.ForeignKey(
+        PurchaseOrderItem,
+        verbose_name=_("purchase item"),
+        related_name="stock_lots",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    store = models.ForeignKey(Store, verbose_name=_("store"), related_name="stock_lots", on_delete=models.CASCADE)
+    unit_cost = models.FloatField(_("unit cost"))
+    quantity_received = models.IntegerField(_("quantity received"))
+    quantity_remaining = models.IntegerField(_("quantity remaining"))
+    received_at = models.DateTimeField(_("received at"))
+    source = models.CharField(_("source"), max_length=20, choices=SOURCE_CHOICES, default="purchase")
+
+    class Meta:
+        verbose_name = _("Stock lot")
+        verbose_name_plural = _("Stock lots")
+        ordering = ["received_at", "id"]
+
+    def __str__(self):
+        return f"{self.goods} @ {self.unit_cost} ({self.quantity_remaining} left)"
+
+
+class StockAllocation(models.Model):
+    goods_order = models.ForeignKey(
+        "order_management.GoodsOrder",
+        verbose_name=_("goods order"),
+        related_name="cost_allocations",
+        on_delete=models.CASCADE,
+    )
+    lot = models.ForeignKey(StockLot, verbose_name=_("stock lot"), related_name="allocations", on_delete=models.PROTECT)
+    quantity = models.IntegerField(_("quantity"))
+    unit_cost = models.FloatField(_("unit cost"))
+    created_at = models.DateTimeField(_("created at"), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _("Stock allocation")
+        verbose_name_plural = _("Stock allocations")
+
+    def __str__(self):
+        return f"{self.goods_order_id} x {self.quantity} @ {self.unit_cost}"
+
+
 class GoodsUpdate(models.Model):
     choice_order=[
         ('deleted_order','Deleted Order'),
@@ -166,6 +266,7 @@ class GoodsUpdate(models.Model):
         ('restocked_broken','Broken Return'),
         ('purchase_order_receipt', 'Purchase Order Receipt'),
         ('sales_return', 'Sales Return'),
+        ('purchase_return', 'Purchase Return'),
         ('store_transfer_out', 'Store Transfer Out'),
         ('store_transfer_in', 'Store Transfer In'),
     ]
@@ -240,9 +341,25 @@ class Leakage(models.Model):
 
 
 class SalesReturn(models.Model):
+    SETTLEMENT_CHOICES = [
+        ("refund", "Refund"),
+        ("credit", "Customer credit"),
+        ("balance", "Reduce balance"),
+    ]
+
     goods_order = models.ForeignKey("order_management.GoodsOrder", verbose_name=_("goods order"), related_name="sales_returns", on_delete=models.CASCADE)
     returned_quantity = models.IntegerField(_("returned quantity"), validators=[validate_value])
     return_reason = models.CharField(_("return reason"), max_length=255, blank=True, null=True)
+    settlement = models.CharField(_("settlement"), max_length=20, choices=SETTLEMENT_CHOICES, default="balance")
+    outcome = models.CharField(
+        _("outcome"),
+        max_length=20,
+        choices=[("equivalent", "Equivalent"), ("leakage", "Leakage")],
+        default="equivalent",
+    )
+    goods_value = models.FloatField(_("selling value returned"), default=0)
+    amount = models.FloatField(_("money settled"), default=0)
+    refund_method = models.CharField(_("refund method"), max_length=30, blank=True, null=True)
     returned_by = models.ForeignKey(get_user_model(), verbose_name=_("returned by"), related_name="sales_returns_created", on_delete=models.CASCADE)
     authorized_by = models.ForeignKey(
         get_user_model(),
@@ -260,5 +377,67 @@ class SalesReturn(models.Model):
 
     def __str__(self):
         return f"Return {self.goods_order_id} x {self.returned_quantity}"
+
+
+class CustomerCredit(models.Model):
+    company = models.ForeignKey(Company, verbose_name=_("company"), related_name="customer_credits", on_delete=models.CASCADE)
+    customer = models.ForeignKey(
+        "user_management.Customer",
+        verbose_name=_("customer"),
+        related_name="credits",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    customer_name = models.CharField(_("customer name"), max_length=150, blank=True, null=True)
+    amount = models.FloatField(_("amount"))
+    sales_return = models.ForeignKey(
+        SalesReturn,
+        verbose_name=_("sales return"),
+        related_name="credits",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    order = models.ForeignKey(
+        "order_management.Order",
+        verbose_name=_("order"),
+        related_name="customer_credits",
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+    )
+    note = models.CharField(_("note"), max_length=255, blank=True, null=True)
+    date_added = models.DateTimeField(_("date added"), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _("Customer credit")
+        verbose_name_plural = _("Customer credits")
+
+    def __str__(self):
+        return f"{self.customer_name or self.customer_id} {self.amount}"
+
+
+class PurchaseReturn(models.Model):
+    SETTLEMENT_CHOICES = [
+        ("cash", "Cash from supplier"),
+        ("bill", "Reduce the bill"),
+    ]
+
+    purchase_item = models.ForeignKey(PurchaseOrderItem, verbose_name=_("purchase item"), related_name="purchase_returns", on_delete=models.CASCADE)
+    quantity = models.IntegerField(_("quantity"), validators=[validate_value])
+    unit_cost = models.FloatField(_("unit cost"))
+    amount = models.FloatField(_("amount"))
+    settlement = models.CharField(_("settlement"), max_length=20, choices=SETTLEMENT_CHOICES)
+    reason = models.CharField(_("reason"), max_length=255, blank=True, null=True)
+    returned_by = models.ForeignKey(get_user_model(), verbose_name=_("returned by"), related_name="purchase_returns_created", on_delete=models.CASCADE)
+    date_added = models.DateTimeField(_("date added"), auto_now_add=True)
+
+    class Meta:
+        verbose_name = _("Purchase return")
+        verbose_name_plural = _("Purchase returns")
+
+    def __str__(self):
+        return f"PO return {self.purchase_item_id} x {self.quantity}"
     
     

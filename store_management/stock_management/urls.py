@@ -1,5 +1,7 @@
 from django.urls import path,include
 from .views import *
+from .insights import StockInsightsAPIView
+from .reports import StockOnHandReportAPIView
 
 urlpatterns = [
     path("categories/", CategoriesListCreateAPIView.as_view(), name="categories"),
@@ -25,9 +27,13 @@ urlpatterns = [
     path("order_issue_goods/<int:id>/", GoodsOrderIssueCreateAPIView.as_view(), name="issue"),
     path("sales_returns/", SalesReturnListCreateAPIView.as_view(), name="sales_returns"),
     path("sales_returns/<int:id>/", SalesReturnRetrieveAPIView.as_view(), name="sales_return_single"),
+    path("purchase_payments/", PurchasePaymentListCreateAPIView.as_view(), name="purchase_payments"),
+    path("purchase_returns/", PurchaseReturnListCreateAPIView.as_view(), name="purchase_returns"),
     path("stock_transfers/", StockTransferListCreateAPIView.as_view(), name="stock_transfers"),
     path("stock_transfers/<int:id>/", StockTransferRetrieveAPIView.as_view(), name="stock_transfer_single"),
     path("temporary_goods_update/", TemporaryGoodsUpdateListCreateAPIView.as_view(), name="temporary_goods_update"),
     path("temporary_goods_update/<int:id>/", TemporaryGoodsUpdateRetrieveUpdateDestroyAPIView.as_view(), name="single_temporary_update"),
-    path("delete_goods_by_user/", DeleteGoodsByUserView.as_view(), name="user_goods_delete")
+    path("delete_goods_by_user/", DeleteGoodsByUserView.as_view(), name="user_goods_delete"),
+    path("stock_on_hand/", StockOnHandReportAPIView.as_view(), name="stock_on_hand"),
+    path("stock_insights/", StockInsightsAPIView.as_view(), name="stock_insights"),
 ]

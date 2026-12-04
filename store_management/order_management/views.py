@@ -27,7 +27,8 @@ from store_management.swagger import (
     goods_issue_write_schema,
     order_write_schema,
 )
-from stock_management.models import Goods, Leakage, SalesReturn, StockTransfer
+from stock_management.models import Goods, Leakage, PurchaseOrder, SalesReturn, StockLot, StockTransfer
+from stock_management.serializers import purchase_order_outstanding
 
 
 class OrderListCreateAPIView(ListCreateAPIView):
@@ -40,6 +41,7 @@ class OrderListCreateAPIView(ListCreateAPIView):
         return get_visible_order_queryset_for_user(
             self.request.user,
             self.queryset,
+            request=self.request,
         ).order_by("-order_no")
     
     def get(self, request, *args, **kwargs):
@@ -69,7 +71,11 @@ class OrderRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
     lookup_field='order_no'
 
     def get_queryset(self):
-        return get_visible_order_queryset_for_user(self.request.user, self.queryset)
+        return get_visible_order_queryset_for_user(
+            self.request.user,
+            self.queryset,
+            request=self.request,
+        )
     
     @swagger_auto_schema(
         tags=["Orders"],
@@ -229,7 +235,12 @@ class DashboardSummaryAPIView(APIView):
         total_discount = orders.aggregate(total=Sum("order_discount"))["total"] or 0
         sales_total = float(sales_total - total_discount)
         total_paid = float(payments.filter(status="completed").aggregate(total=Sum("amount"))["total"] or 0)
-        inventory_value = float(goods.aggregate(total=Sum(F("goods_quantity") * F("buying_price")))["total"] or 0)
+        inventory_value = float(
+            StockLot.objects.filter(store__company=company, quantity_remaining__gt=0).aggregate(
+                total=Sum(F("quantity_remaining") * F("unit_cost"))
+            )["total"]
+            or 0
+        )
         low_stock_count = goods.filter(goods_quantity__lte=F("alert_on_goods_quantity")).count()
         leakage_total = leakages.aggregate(total=Sum("amount_broken"))["total"] or 0
         returns_total = returns.aggregate(total=Sum("returned_quantity"))["total"] or 0
@@ -271,3 +282,128 @@ class DashboardSummaryAPIView(APIView):
             "top_goods": top_goods,
         }
         return Response(response, status=HTTP_200_OK)
+
+
+class DebtsAPIView(APIView):
+    authentication_classes = [BasicAuthentication, TokenAuthentication]
+    permission_classes = [IsAuthenticated, IsShopOwner]
+    required_permissions = ["order_management.view_auditlog"]
+
+    def get(self, request):
+        company = request.user.user_company
+        receivables = []
+        for order in (
+            Order.objects.filter(
+                creator__user_company=company,
+                on_credit=True,
+                authorization_status__in=[
+                    OrderAuthorizationStatus.APPROVED,
+                    OrderAuthorizationStatus.PARTIALLY_PAID,
+                    OrderAuthorizationStatus.PAID,
+                ],
+            )
+            .select_related("customer")
+            .prefetch_related("order_goods", "payments")
+            .order_by("-order_no")
+        ):
+            outstanding = max(
+                (calculate_order_total(order) or 0) - (calculate_completed_payments(order) or 0),
+                0,
+            )
+            if outstanding <= 0:
+                continue
+            receivables.append(
+                {
+                    "id": order.order_no,
+                    "source": "sale",
+                    "reference": f"Order #{order.order_no}",
+                    "party": order.customer_name or (order.customer.customer_username if order.customer_id else "Customer"),
+                    "amount": round(outstanding, 2),
+                    "date": (order.date_added.date().isoformat() if order.date_added else None),
+                    "direction": "owed_to_me",
+                }
+            )
+
+        payables = []
+        for purchase in (
+            PurchaseOrder.objects.filter(
+                store__company=company,
+                on_credit=True,
+                status="received",
+            )
+            .select_related("supplier")
+            .prefetch_related("items", "payments")
+            .order_by("-id")
+        ):
+            outstanding = purchase_order_outstanding(purchase)
+            if outstanding <= 0:
+                continue
+            payables.append(
+                {
+                    "id": purchase.id,
+                    "source": "purchase",
+                    "reference": f"PO-{purchase.id}",
+                    "party": purchase.supplier.supplier_name if purchase.supplier_id else "Supplier",
+                    "amount": round(outstanding, 2),
+                    "date": (purchase.date_added.date().isoformat() if purchase.date_added else None),
+                    "direction": "i_owe",
+                }
+            )
+
+        receivable_total = round(sum(row["amount"] for row in receivables), 2)
+        payable_total = round(sum(row["amount"] for row in payables), 2)
+        return Response(
+            {
+                "receivables": {"total": receivable_total, "count": len(receivables), "rows": receivables},
+                "payables": {"total": payable_total, "count": len(payables), "rows": payables},
+                "net": round(receivable_total - payable_total, 2),
+            }
+        )
+
+
+class ExpenseListCreateAPIView(ListCreateAPIView):
+    queryset = Expense.objects.all().select_related("store", "recorded_by", "company")
+    serializer_class = ExpenseSerializer
+    authentication_classes = [BasicAuthentication, TokenAuthentication]
+    permission_classes = [IsAuthenticated, IsShopOwner]
+
+    def get_queryset(self):
+        queryset = self.queryset.filter(company=self.request.user.user_company)
+        category = self.request.query_params.get("category")
+        store = self.request.query_params.get("store")
+        start_date = parse_date(self.request.query_params.get("start_date", "") or "")
+        end_date = parse_date(self.request.query_params.get("end_date", "") or "")
+        if category and category != "all":
+            queryset = queryset.filter(category=category)
+        if store and store != "all":
+            queryset = queryset.filter(store_id=store)
+        if start_date:
+            queryset = queryset.filter(expense_date__gte=start_date)
+        if end_date:
+            queryset = queryset.filter(expense_date__lte=end_date)
+        return queryset
+
+
+class ExpenseRetrieveUpdateDestroyAPIView(RetrieveUpdateDestroyAPIView):
+    queryset = Expense.objects.all().select_related("store", "recorded_by", "company")
+    serializer_class = ExpenseSerializer
+    authentication_classes = [BasicAuthentication, TokenAuthentication]
+    permission_classes = [IsAuthenticated, IsShopOwner]
+    lookup_field = "id"
+
+    def get_queryset(self):
+        return self.queryset.filter(company=self.request.user.user_company)
+
+    def perform_destroy(self, instance):
+        from store_management.audit import create_audit_log
+
+        create_audit_log(
+            actor=self.request.user,
+            company=self.request.user.user_company,
+            action="expense.deleted",
+            entity_type="Expense",
+            entity_id=instance.id,
+            description="Business expense deleted",
+            payload={"title": instance.title, "amount": instance.amount, "category": instance.category},
+        )
+        instance.delete()

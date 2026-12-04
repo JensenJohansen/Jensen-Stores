@@ -136,7 +136,11 @@ else:
                     "store_name": openapi.Schema(type=openapi.TYPE_STRING),
                     "company": openapi.Schema(type=openapi.TYPE_STRING),
                     "store_location": openapi.Schema(type=openapi.TYPE_STRING),
-                    "store_supervisor": openapi.Schema(type=openapi.TYPE_STRING),
+                    "store_supervisor": openapi.Schema(
+                        type=openapi.TYPE_ARRAY,
+                        items=openapi.Schema(type=openapi.TYPE_STRING),
+                        description="Usernames of storekeepers assigned to this store. A single username is also accepted.",
+                    ),
                 },
             )
         },
